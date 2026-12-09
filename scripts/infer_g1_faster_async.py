@@ -28,7 +28,9 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import json
 import logging
+import os
 import signal
 import sys
 import threading
@@ -46,6 +48,9 @@ LEFT_ARM_SLICE = slice(0, 7)
 LEFT_GRIPPER_IDX = 7
 RIGHT_ARM_SLICE = slice(8, 15)
 RIGHT_GRIPPER_IDX = 15
+LEFT_ARM_JOINT_NAMES: tuple[str, ...] = tuple(f"left_arm_joint{i}" for i in range(1, 8))
+RIGHT_ARM_JOINT_NAMES: tuple[str, ...] = tuple(f"right_arm_joint{i}" for i in range(1, 8))
+ARM_JOINT_NAMES: list[str] = list(LEFT_ARM_JOINT_NAMES + RIGHT_ARM_JOINT_NAMES)
 
 
 # ---------------------------------------------------------------------------
@@ -456,7 +461,10 @@ class SafetyConfig:
     max_first_delta_rad: float = 0.25
     auto_approach_start: bool = False
     approach_speed_rad_s: float = 0.25
-    max_joint_vel_rad_s: float = 2.5
+    max_joint_vel_rad_s: float = 1.5
+    max_tracking_lead_rad: float = 0.25
+    max_tracking_stall_ticks: int = 15
+    abort_on_tracking_stall: bool = True
     joint_min_rad: float = -2.60
     joint_max_rad: float = 2.60
     gripper_min_m: float = 0.0
@@ -465,7 +473,7 @@ class SafetyConfig:
 
 
 class ActionSafetyGuard:
-    """Enforces first-command jump guard, per-tick velocity clamp, soft limits, and gripper deadband."""
+    """Enforces first-command jump guard, per-tick velocity clamp, tracking-lead guard, soft limits, and gripper deadband."""
 
     def __init__(self, cfg: SafetyConfig) -> None:
         self.cfg = cfg
@@ -474,12 +482,20 @@ class ActionSafetyGuard:
         self._last_cmd_arm_14: np.ndarray | None = None
         self._last_sent_left_gripper_m: float | None = None
         self._last_sent_right_gripper_m: float | None = None
+        self._stall_anchor_arm_14: np.ndarray | None = None
+        self._stall_ticks: int = 0
+        self.last_tracking_lead_rad: float = 0.0
+        self.last_lead_clamped: bool = False
 
     def reset(self) -> None:
         self._first_cmd_checked = False
         self._last_cmd_arm_14 = None
         self._last_sent_left_gripper_m = None
         self._last_sent_right_gripper_m = None
+        self._stall_anchor_arm_14 = None
+        self._stall_ticks = 0
+        self.last_tracking_lead_rad = 0.0
+        self.last_lead_clamped = False
 
     def process_command(
         self,
@@ -538,6 +554,44 @@ class ActionSafetyGuard:
             self.cfg.joint_min_rad,
             self.cfg.joint_max_rad,
         ).astype(np.float32)
+
+        # Real-time tracking-lead guard: prevent open-loop command runaway far ahead of physical joints
+        lead_before_clamp = float(np.max(np.abs(clamped_arm - current_arm)))
+        self.last_lead_clamped = False
+        if self.cfg.max_tracking_lead_rad > 0.0:
+            if lead_before_clamp > self.cfg.max_tracking_lead_rad:
+                self.last_lead_clamped = True
+                if self._stall_anchor_arm_14 is None:
+                    self._stall_anchor_arm_14 = current_arm.copy()
+                    self._stall_ticks = 1
+                else:
+                    moved = float(np.max(np.abs(current_arm - self._stall_anchor_arm_14)))
+                    if moved < 0.005:
+                        self._stall_ticks += 1
+                    else:
+                        self._stall_anchor_arm_14 = current_arm.copy()
+                        self._stall_ticks = 1
+                if (
+                    self.cfg.abort_on_tracking_stall
+                    and self.cfg.max_tracking_stall_ticks > 0
+                    and self._stall_ticks >= self.cfg.max_tracking_stall_ticks
+                ):
+                    raise RuntimeError(
+                        f"Safety abort: arm failed to follow commands for {self._stall_ticks} consecutive ticks "
+                        f"(lead={lead_before_clamp:.4f} rad > limit={self.cfg.max_tracking_lead_rad:.4f} rad, "
+                        f"physical motion < 0.005 rad). Check controller status / E-stop."
+                    )
+                clamped_arm = np.clip(
+                    clamped_arm,
+                    current_arm - self.cfg.max_tracking_lead_rad,
+                    current_arm + self.cfg.max_tracking_lead_rad,
+                ).astype(np.float32)
+                clamped_arm = np.clip(clamped_arm, self.cfg.joint_min_rad, self.cfg.joint_max_rad).astype(np.float32)
+            else:
+                self._stall_anchor_arm_14 = None
+                self._stall_ticks = 0
+
+        self.last_tracking_lead_rad = float(np.max(np.abs(clamped_arm - current_arm)))
         self._last_cmd_arm_14 = clamped_arm.copy()
 
         # Gripper conversion & 2mm deadband
@@ -598,12 +652,22 @@ class GalbotG1Adapter:
         client_letterbox_224: bool = True,
         gripper_velocity_mps: float = 0.08,
         gripper_effort: float = 30.0,
-        init_timeout_s: float = 5.0,
+        gripper_path: str = "joint",
+        time_from_start_s: float = 0.0,
+        start_controller: bool = True,
+        dry_run: bool = False,
+        init_timeout_s: float = 8.0,
     ) -> None:
+        if gripper_path not in ("joint", "cmd"):
+            raise ValueError(f"gripper_path must be 'joint' or 'cmd', got {gripper_path!r}")
         self.safety = ActionSafetyGuard(safety_cfg)
         self.client_letterbox_224 = client_letterbox_224
         self.gripper_velocity_mps = float(gripper_velocity_mps)
         self.gripper_effort = float(gripper_effort)
+        self.gripper_path = gripper_path
+        self.time_from_start_s = float(time_from_start_s)
+        self.start_controller = bool(start_controller)
+        self.dry_run = bool(dry_run)
         self.init_timeout_s = float(init_timeout_s)
 
         self._robot: Any = None
@@ -613,6 +677,7 @@ class GalbotG1Adapter:
         self._ControlStatus: Any = None
         self._joint_cmds_14: list[Any] = []
         self._connected = False
+        self.last_command_record: dict[str, Any] = {}
 
     def connect(self) -> None:
         from galbot_sdk.g1 import ControlStatus, G1JointGroup, GalbotRobot, JointCommand, SensorType
@@ -634,19 +699,43 @@ class GalbotG1Adapter:
         self._joint_cmds_14 = [JointCommand() for _ in range(14)]
         self._connected = True
 
-        # Wait briefly until sensors & joint states publish their first valid frame
+        # Wait until sensors & joint states publish their first valid frame
         deadline = time.monotonic() + self.init_timeout_s
         while time.monotonic() < deadline:
             if not self._robot.is_running():
                 raise RuntimeError("GalbotRobot stopped running during initialization")
             try:
                 self.get_observation()
-                logger.info("GalbotG1Adapter initialized: all 3 cameras + 16-DOF state ready")
-                return
+                break
             except Exception:  # noqa: BLE001
                 time.sleep(0.05)
+        else:
+            raise TimeoutError(f"Timed out after {self.init_timeout_s:.1f}s waiting for G1 cameras/joint states")
 
-        raise TimeoutError(f"Timed out after {self.init_timeout_s:.1f}s waiting for G1 cameras/joint states")
+        if self.dry_run:
+            logger.info("GalbotG1Adapter initialized in DRY-RUN mode: sensors ready, controller NOT actuated")
+            return
+
+        if self.start_controller:
+            last_status: Any = None
+            for attempt in range(1, 4):
+                last_status = self._robot.start_controller("all")
+                logger.info("start_controller('all') attempt %d/3 -> %s", attempt, last_status)
+                if last_status == self._ControlStatus.SUCCESS:
+                    break
+                time.sleep(1.0)
+            if last_status != self._ControlStatus.SUCCESS:
+                raise RuntimeError(
+                    f"GalbotRobot.start_controller('all') failed with status {last_status}. "
+                    "Check robot enable state and E-stop."
+                )
+
+        logger.info(
+            "GalbotG1Adapter initialized: 3 cameras + 16-DOF state ready "
+            "(time_from_start_s=%.4f, gripper_path=%s)",
+            self.time_from_start_s,
+            self.gripper_path,
+        )
 
     def is_running(self) -> bool:
         return bool(self._robot is not None and self._robot.is_running())
@@ -668,7 +757,7 @@ class GalbotG1Adapter:
                 rgb = letterbox_rgb(rgb, size=224)
             images[cam_key] = rgb
 
-        arm_positions = self._robot.get_joint_positions(["left_arm", "right_arm"], [])
+        arm_positions = self._robot.get_joint_positions([], ARM_JOINT_NAMES)
         if len(arm_positions) != 14:
             raise RuntimeError(f"Expected 14 arm joint positions, got {len(arm_positions)}")
 
@@ -686,11 +775,14 @@ class GalbotG1Adapter:
         return images, state
 
     def _approach_start_pose(self, target_arm_14: np.ndarray) -> None:
+        if self.dry_run:
+            logger.info("[DRY-RUN] Skipping blocking auto-approach set_joint_positions")
+            return
         assert self._robot is not None
         status = self._robot.set_joint_positions(
             [float(x) for x in target_arm_14],
-            ["left_arm", "right_arm"],
             [],
+            ARM_JOINT_NAMES,
             True,
             float(self.safety.cfg.approach_speed_rad_s),
             15.0,
@@ -705,50 +797,89 @@ class GalbotG1Adapter:
             current_state_16,
             approach_fn=self._approach_start_pose,
         )
+        self.last_command_record = {
+            "sdk_arm_14": arm_14.tolist(),
+            "sdk_left_gripper_m": left_m,
+            "sdk_right_gripper_m": right_m,
+            "tracking_lead_rad": self.safety.last_tracking_lead_rad,
+            "lead_clamped": self.safety.last_lead_clamped,
+            "dry_run": self.dry_run,
+        }
+        if self.dry_run:
+            return
 
         for i in range(14):
             self._joint_cmds_14[i].position = float(arm_14[i])
 
-        dt = 1.0 / self.safety.cfg.fps
         status = self._robot.set_joint_commands(
             self._joint_cmds_14,
-            ["left_arm", "right_arm"],
             [],
-            dt,
+            ARM_JOINT_NAMES,
+            self.time_from_start_s,
         )
         if status != self._ControlStatus.SUCCESS:
-            logger.warning("set_joint_commands returned non-SUCCESS status: %s", status)
-
-        if left_m is not None:
-            g_status = self._robot.set_gripper_command(
-                self._G1JointGroup.left_gripper,
-                left_m,
-                self.gripper_velocity_mps,
-                self.gripper_effort,
-                False,
+            raise RuntimeError(
+                f"Safety abort: set_joint_commands returned non-SUCCESS status: {status}"
             )
-            if g_status != self._ControlStatus.SUCCESS:
-                logger.warning("left_gripper set_gripper_command returned %s", g_status)
 
-        if right_m is not None:
-            g_status = self._robot.set_gripper_command(
-                self._G1JointGroup.right_gripper,
-                right_m,
-                self.gripper_velocity_mps,
-                self.gripper_effort,
-                False,
-            )
-            if g_status != self._ControlStatus.SUCCESS:
-                logger.warning("right_gripper set_gripper_command returned %s", g_status)
+        if self.gripper_path == "joint":
+            grip_cmds: list[Any] = []
+            grip_groups: list[Any] = []
+            if left_m is not None:
+                c = self._JointCommand()
+                c.position = float(left_m)
+                c.velocity = self.gripper_velocity_mps
+                c.effort = self.gripper_effort
+                grip_cmds.append(c)
+                grip_groups.append(self._G1JointGroup.left_gripper)
+            if right_m is not None:
+                c = self._JointCommand()
+                c.position = float(right_m)
+                c.velocity = self.gripper_velocity_mps
+                c.effort = self.gripper_effort
+                grip_cmds.append(c)
+                grip_groups.append(self._G1JointGroup.right_gripper)
+            if grip_cmds:
+                g_status = self._robot.set_joint_commands(
+                    grip_cmds,
+                    grip_groups,
+                    [],
+                    self.time_from_start_s,
+                )
+                if g_status != self._ControlStatus.SUCCESS:
+                    logger.warning("gripper set_joint_commands returned %s", g_status)
+        else:
+            if left_m is not None:
+                g_status = self._robot.set_gripper_command(
+                    self._G1JointGroup.left_gripper,
+                    left_m,
+                    self.gripper_velocity_mps,
+                    self.gripper_effort,
+                    False,
+                )
+                if g_status != self._ControlStatus.SUCCESS:
+                    logger.warning("left_gripper set_gripper_command returned %s", g_status)
+
+            if right_m is not None:
+                g_status = self._robot.set_gripper_command(
+                    self._G1JointGroup.right_gripper,
+                    right_m,
+                    self.gripper_velocity_mps,
+                    self.gripper_effort,
+                    False,
+                )
+                if g_status != self._ControlStatus.SUCCESS:
+                    logger.warning("right_gripper set_gripper_command returned %s", g_status)
 
     def close(self) -> None:
         if self._robot is None or not self._connected:
             return
         self._connected = False
-        try:
-            self._robot.stop_trajectory_execution()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("stop_trajectory_execution failed during shutdown: %s", exc)
+        if not self.dry_run:
+            try:
+                self._robot.stop_trajectory_execution()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("stop_trajectory_execution failed during shutdown: %s", exc)
         try:
             self._robot.request_shutdown()
             self._robot.wait_for_shutdown()
@@ -835,6 +966,7 @@ def run_control_loop(
     prompt: str,
     max_steps: int = 0,
     log_interval: int = 30,
+    record_trace: str | None = None,
 ) -> dict[str, Any]:
     """Run the 30 Hz closed-loop control loop with SIGINT/SIGTERM handling and `finally` shutdown."""
     stop_event = threading.Event()
@@ -853,6 +985,7 @@ def run_control_loop(
     dt = 1.0 / controller.fps
     ticks = 0
     tick_durations_ms: list[float] = []
+    trace_records: list[dict[str, Any]] = []
 
     robot.connect()
     try:
@@ -870,13 +1003,32 @@ def run_control_loop(
             tick_ms = (time.monotonic() - tick_start) * 1000.0
             tick_durations_ms.append(tick_ms)
 
+            if record_trace:
+                cmd_rec = getattr(robot, "last_command_record", {})
+                raw_arm = extract_arm_14(action_16)
+                st_arm = extract_arm_14(raw_state_16)
+                trace_records.append(
+                    {
+                        "tick": ticks - 1,
+                        "t_monotonic": tick_start,
+                        "tick_ms": tick_ms,
+                        "queue_len": controller.queue_len,
+                        "num_requests": controller.num_requests,
+                        "obs_state_16": np.asarray(raw_state_16, dtype=np.float32).tolist(),
+                        "raw_action_16": np.asarray(action_16, dtype=np.float32).tolist(),
+                        "max_abs_raw_minus_state_arm": float(np.max(np.abs(raw_arm - st_arm))),
+                        **cmd_rec,
+                    }
+                )
+
             if log_interval > 0 and ticks % log_interval == 0:
                 mean_ttfa = float(np.mean(controller.ttfa_ms_history)) if controller.ttfa_ms_history else 0.0
                 mean_total = (
                     float(np.mean(controller.total_infer_ms_history)) if controller.total_infer_ms_history else 0.0
                 )
+                lead_rad = getattr(getattr(robot, "safety", None), "last_tracking_lead_rad", 0.0)
                 logger.info(
-                    "tick=%d queue=%d reqs=%d overruns=%d ttfa_ms=%.1f total_infer_ms=%.1f tick_ms=%.1f",
+                    "tick=%d queue=%d reqs=%d overruns=%d ttfa_ms=%.1f total_infer_ms=%.1f tick_ms=%.1f lead_rad=%.3f",
                     ticks,
                     controller.queue_len,
                     controller.num_requests,
@@ -884,6 +1036,7 @@ def run_control_loop(
                     mean_ttfa,
                     mean_total,
                     tick_ms,
+                    lead_rad,
                 )
 
             next_tick += dt
@@ -899,6 +1052,24 @@ def run_control_loop(
         if is_main_thread:
             signal.signal(signal.SIGINT, prev_sigint)
             signal.signal(signal.SIGTERM, prev_sigterm)
+        if record_trace:
+            out_dir = os.path.dirname(os.path.abspath(record_trace))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            with open(record_trace, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "ticks": ticks,
+                        "num_requests": controller.num_requests,
+                        "num_overruns": controller.num_overruns,
+                        "ttfa_ms": list(controller.ttfa_ms_history),
+                        "total_infer_ms": list(controller.total_infer_ms_history),
+                        "trace": trace_records,
+                    },
+                    f,
+                    indent=2,
+                )
+            logger.info("Saved %d tick trace records to %s", len(trace_records), record_trace)
 
     return {
         "ticks": ticks,
@@ -1087,9 +1258,17 @@ def _run_unit_self_tests() -> None:
     assert ctrl_ov.num_overruns == 1
     assert remaining_vals == [52.0, 53.0, 54.0, 55.0, 56.0, 57.0], f"Overdue skip mismatch: {remaining_vals}"
 
-    print("[self-test] 8/9 Testing safety guards (first-jump abort/approach, velocity clamp, soft limits, gripper deadband)...")
+    print(
+        "[self-test] 8/9 Testing safety guards (first-jump abort/approach, velocity clamp, tracking-lead/stall guard, soft limits, gripper deadband)..."
+    )
     cfg_abort = SafetyConfig(
-        fps=30.0, max_first_delta_rad=0.25, auto_approach_start=False, max_joint_vel_rad_s=2.5, joint_min_rad=-2.6, joint_max_rad=2.6
+        fps=30.0,
+        max_first_delta_rad=0.25,
+        auto_approach_start=False,
+        max_joint_vel_rad_s=2.5,
+        max_tracking_lead_rad=0.0,
+        joint_min_rad=-2.6,
+        joint_max_rad=2.6,
     )
     guard_abort = ActionSafetyGuard(cfg_abort)
     cur0 = np.zeros((16,), dtype=np.float32)
@@ -1103,7 +1282,13 @@ def _run_unit_self_tests() -> None:
     assert aborted, "Expected first-command jump guard to raise RuntimeError when auto_approach_start=False"
 
     cfg_approach = SafetyConfig(
-        fps=30.0, max_first_delta_rad=0.25, auto_approach_start=True, max_joint_vel_rad_s=2.5, joint_min_rad=-2.6, joint_max_rad=2.6
+        fps=30.0,
+        max_first_delta_rad=0.25,
+        auto_approach_start=True,
+        max_joint_vel_rad_s=2.5,
+        max_tracking_lead_rad=0.0,
+        joint_min_rad=-2.6,
+        joint_max_rad=2.6,
     )
     guard_ok = ActionSafetyGuard(cfg_approach)
     approached: list[np.ndarray] = []
@@ -1128,19 +1313,50 @@ def _run_unit_self_tests() -> None:
         arm_cur, _, _ = guard_ok.process_command(next_act, cur0)
     assert abs(arm_cur[0] - 2.60) < 1e-5, f"Soft joint limit failed: {arm_cur[0]}"
 
+    # Tracking-lead clamp + stall abort when physical arm does not follow commands
+    cfg_lead = SafetyConfig(
+        fps=30.0,
+        max_first_delta_rad=0.25,
+        max_joint_vel_rad_s=3.0,  # 0.10 rad/tick
+        max_tracking_lead_rad=0.20,
+        max_tracking_stall_ticks=4,
+        abort_on_tracking_stall=True,
+    )
+    guard_lead = ActionSafetyGuard(cfg_lead)
+    ramp_act = np.zeros((16,), dtype=np.float32)
+    ramp_act[0] = 0.25
+    # Tick 1: 0.10 <= 0.20; Tick 2: 0.20 <= 0.20; Tick 3..5: exceeds 0.20 (clamped to 0.20); Tick 6: stall abort!
+    ramp_act_far = np.zeros((16,), dtype=np.float32)
+    ramp_act_far[0] = 1.0
+    a_t1, _, _ = guard_lead.process_command(ramp_act, cur0)
+    assert abs(a_t1[0] - 0.10) < 1e-5
+    a_t2, _, _ = guard_lead.process_command(ramp_act_far, cur0)
+    assert abs(a_t2[0] - 0.20) < 1e-5
+    stall_aborted = False
+    for _ in range(5):
+        try:
+            a_clamped, _, _ = guard_lead.process_command(ramp_act_far, cur0)
+            assert abs(a_clamped[0] - 0.20) < 1e-5, f"Expected lead clamp at 0.20, got {a_clamped[0]}"
+        except RuntimeError as exc:
+            stall_aborted = "failed to follow commands" in str(exc)
+            break
+    assert stall_aborted, "Expected tracking-stall RuntimeError when arm remains immobile"
+
     print("[self-test] 9/9 Testing watchdog timeout & worker exception propagation...")
 
     class _HangingClient:
         def infer(self, obs: dict[str, Any]) -> dict[str, Any]:
-            time.sleep(0.30)
+            time.sleep(0.12)
             return {"actions": np.zeros((50, 16), dtype=np.float32)}
 
         def infer_streaming(self, obs: dict[str, Any], *, on_actions_ready=None) -> dict[str, Any]:
-            time.sleep(0.30)
+            time.sleep(0.12)
+            if on_actions_ready is not None:
+                on_actions_ready(np.zeros((8, 16), dtype=np.float32))
             return {"actions": np.zeros((50, 16), dtype=np.float32)}
 
     ctrl_to = FASTERAsyncActionController(
-        _HangingClient(), fps=30.0, delay=3, exec_horizon=8, early_stop_actions=8, streaming=True, infer_timeout_s=0.05
+        _HangingClient(), fps=30.0, delay=3, exec_horizon=8, early_stop_actions=8, streaming=True, infer_timeout_s=0.04
     )
     t_start = time.monotonic()
     timed_out = False
@@ -1149,6 +1365,7 @@ def _run_unit_self_tests() -> None:
     except TimeoutError:
         timed_out = True
     dt_to = time.monotonic() - t_start
+    ctrl_to.wait_idle(timeout_s=0.5)
     assert timed_out, "Expected watchdog TimeoutError on hanging inference"
     assert dt_to < 0.20, f"Watchdog took too long to fire: {dt_to:.3f}s"
 
@@ -1260,6 +1477,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gripper-deadband-m", type=float, default=0.002, help="Gripper deadband in meters (default 2mm)")
     parser.add_argument("--gripper-velocity-mps", type=float, default=0.08, help="Gripper speed in m/s")
     parser.add_argument("--gripper-effort", type=float, default=30.0, help="Gripper effort limit in N*m")
+    parser.add_argument(
+        "--gripper-path",
+        choices=["joint", "cmd"],
+        default="joint",
+        help="Gripper SDK path: 'joint' (set_joint_commands streaming, default) or 'cmd' (set_gripper_command)",
+    )
+    parser.add_argument(
+        "--time-from-start-s",
+        type=float,
+        default=0.0,
+        help="Expected arrival time passed to set_joint_commands (default 0.0 = fastest arrival for streaming)",
+    )
+    parser.add_argument(
+        "--start-controller",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Call robot.start_controller('all') after init() before sending streaming commands (default True)",
+    )
     parser.add_argument("--max-first-delta-rad", type=float, default=0.25, help="First-command jump guard threshold (rad)")
     parser.add_argument(
         "--auto-approach-start",
@@ -1267,9 +1502,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Smoothly approach first target via blocking set_joint_positions if jump exceeds --max-first-delta-rad",
     )
     parser.add_argument("--approach-speed-rad-s", type=float, default=0.25, help="Auto-approach speed (rad/s)")
-    parser.add_argument("--max-joint-vel-rad-s", type=float, default=2.5, help="Per-tick velocity clamp (rad/s)")
+    parser.add_argument(
+        "--max-joint-vel-rad-s",
+        type=float,
+        default=1.5,
+        help="Per-tick velocity clamp in rad/s (default 1.5 = 0.05 rad/tick at 30 Hz)",
+    )
+    parser.add_argument(
+        "--max-tracking-lead-rad",
+        type=float,
+        default=0.25,
+        help="Max allowed lead of commanded arm pose ahead of measured joint state in rad (0 disables)",
+    )
+    parser.add_argument(
+        "--max-tracking-stall-ticks",
+        type=int,
+        default=15,
+        help="Abort if commanded lead exceeds --max-tracking-lead-rad while arm moves <0.005 rad for N ticks (0 disables)",
+    )
     parser.add_argument("--joint-min-rad", type=float, default=-2.60, help="Soft lower arm joint limit (rad)")
     parser.add_argument("--joint-max-rad", type=float, default=2.60, help="Soft upper arm joint limit (rad)")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read real G1 sensors & run policy inference without actuating robot or calling start_controller",
+    )
+    parser.add_argument(
+        "--record-trace",
+        default=None,
+        help="Optional output JSON path to record per-tick states, raw policy actions, and SDK commands",
+    )
     parser.add_argument("--mock-robot", action="store_true", help="Use MockGalbotG1Adapter instead of real GalbotSDK")
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-tests and exit")
     parser.add_argument(
@@ -1321,6 +1583,9 @@ def main(argv: list[str] | None = None) -> int:
         auto_approach_start=args.auto_approach_start,
         approach_speed_rad_s=args.approach_speed_rad_s,
         max_joint_vel_rad_s=args.max_joint_vel_rad_s,
+        max_tracking_lead_rad=args.max_tracking_lead_rad,
+        max_tracking_stall_ticks=args.max_tracking_stall_ticks,
+        abort_on_tracking_stall=not args.dry_run,
         joint_min_rad=args.joint_min_rad,
         joint_max_rad=args.joint_max_rad,
         gripper_min_m=args.gripper_min_m,
@@ -1338,6 +1603,10 @@ def main(argv: list[str] | None = None) -> int:
             client_letterbox_224=args.client_letterbox_224,
             gripper_velocity_mps=args.gripper_velocity_mps,
             gripper_effort=args.gripper_effort,
+            gripper_path=args.gripper_path,
+            time_from_start_s=args.time_from_start_s,
+            start_controller=args.start_controller,
+            dry_run=args.dry_run,
         )
 
     stats = run_control_loop(
@@ -1346,6 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
         prompt=args.prompt,
         max_steps=args.max_steps,
         log_interval=args.log_interval,
+        record_trace=args.record_trace,
     )
     logger.info(
         "Control loop exited cleanly after %d ticks (%d requests, %d overruns).",
