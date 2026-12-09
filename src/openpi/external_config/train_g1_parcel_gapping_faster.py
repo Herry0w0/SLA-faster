@@ -27,7 +27,7 @@ my_config = TrainConfig(
     project_name="sla-faster-g1-parcel-gapping",
     model=_MODEL_CONFIG,
     data=LeRobotGalbotG1DataConfig(
-        repo_id="/mnt/data3/jiangxirui/parcel_gapping_lerobot_v3_rel50",
+        repo_id="/mnt/data3/jiangxirui/datasets/processed/parcel_gapping_lerobot_v3_rel50",
         assets=AssetsConfig(
             assets_dir="/mnt/data3/jiangxirui/train_outputs/sla_faster/assets",
             asset_id="train_g1_parcel_gapping_faster",
@@ -39,7 +39,7 @@ my_config = TrainConfig(
     state_dropout_prob=0.5,
     freeze_filter=_MODEL_CONFIG.get_freeze_filter(),
     weight_loader=weight_loaders.CheckpointWeightLoader(
-        "/mnt/data3/jiangxirui/checkpoints/sla/params"
+        "/mnt/data3/jiangxirui/models/pretrained/sla/params"
     ),
     assets_base_dir="/mnt/data3/jiangxirui/train_outputs/sla_faster/assets",
     checkpoint_base_dir="/mnt/data3/jiangxirui/train_outputs/sla_faster",
@@ -64,7 +64,7 @@ my_config = TrainConfig(
     # Spatial Forcing / SLA alignment configs
     align_enabled=True,
     align_target_model="auto",
-    vggt_weight_path="/mnt/data3/jiangxirui/checkpoints/sla/omnivggt",
+    vggt_weight_path="/mnt/data3/jiangxirui/models/pretrained/sla/omnivggt",
     vla_layers_align=12,
     vla_adapt_layers_align=False,
     vggt_layers_align=-1,

@@ -42,7 +42,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--dataset", default="/mnt/data3/jiangxirui/parcel_gapping_lerobot_v3_rel50")
+    parser.add_argument("--dataset", default="/mnt/data3/jiangxirui/datasets/processed/parcel_gapping_lerobot_v3_rel50")
     parser.add_argument("--frame-idx", type=int, default=100)
     parser.add_argument("--delay", type=int, default=2)
     parser.add_argument("--streaming", action="store_true")
